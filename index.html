@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <title>SISTEMA SENDER // CENTRO DE COMANDO</title>
+    <style>
+        body { margin: 0; padding: 20px; background-color: #0d1117; color: #c9d1d9; font-family: -apple-system, sans-serif; }
+        .header { display: flex; justify-content: space-between; border-bottom: 1px solid #30363d; padding-bottom: 15px; margin-bottom: 20px; }
+        #cctvGrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(350px, 1fr)); gap: 20px; justify-items: center; max-width: 1400px; margin: 0 auto; }
+        .monitor-box { background-color: #161b22; border: 1px solid #30363d; border-radius: 8px; overflow: hidden; display: flex; flex-direction: column; width: 100%; max-width: 500px; position: relative; }
+        .monitor-box:fullscreen { max-width: none; width: 100vw; height: 100vh; border-radius: 0; }
+        .video-container { width: 100%; aspect-ratio: 16/9; background: #000; display: flex; align-items: center; justify-content: center; flex-grow: 1; }
+        video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+        .cam-info { background-color: #1a1f26; padding: 10px 15px; display: flex; justify-content: space-between; font-size: 11px; font-family: monospace; border-bottom: 1px solid #30363d; color: #8b949e; }
+        .controls { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; padding: 12px; background-color: #0d1117; }
+        button { background-color: #21262d; border: 1px solid #30363d; color: #c9d1d9; padding: 8px; cursor: pointer; border-radius: 4px; font-size: 10px; font-weight: 600; text-transform: uppercase; }
+        .btn-apagar { color: #f85149; grid-column: span 3; margin-top: 4px; }
+        .btn-exit-zoom { display: none; position: absolute; top: 10px; right: 10px; z-index: 99; background: #f85149; color: white; padding: 10px; border: none; cursor: pointer; border-radius: 4px; }
+        .monitor-box:fullscreen .btn-exit-zoom { display: block; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>[ CONTROL_CENTER ]</h1>
+        <div id="globalStatus" style="font-family: monospace; font-size: 11px; color: #58a6ff;">STATUS: MONITORING_ACTIVE</div>
+    </div>
+    <div id="cctvGrid"></div>
+
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-app.js";
+        import { getFirestore, collection, doc, onSnapshot, updateDoc, deleteDoc, setDoc, deleteField } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-firestore.js";
+
+        const firebaseConfig = {
+            apiKey: "AIzaSyCK_WxpjzW3wblhIjCGBJZXNlQ4YKM5IxQ",
+            authDomain: "explana-ae7bb.firebaseapp.com",
+            projectId: "explana-ae7bb",
+            storageBucket: "explana-ae7bb.firebasestorage.app",
+            messagingSenderId: "1036958420186",
+            appId: "1:1036958420186:web:71f2c6658d0407d9a629e3"
+        };
+        const app = initializeApp(firebaseConfig);
+        const db = getFirestore(app);
+        const conexoesAtivas = {};
+
+        const configuration = { iceServers: [ { urls: "stun:stun.l.google.com:19302" }, { urls: "turn:144.22.225.58:3478?transport=udp", username: "filho", credential: "monitor2026" }, { urls: "turn:144.22.225.58:3478?transport=tcp", username: "filho", credential: "monitor2026" } ] };
+
+        onSnapshot(collection(db, "sessoes"), (snapshot) => {
+            snapshot.docChanges().forEach(change => {
+                const id = change.doc.id;
+                const data = change.doc.data();
+                
+                if ((change.type === 'added' || change.type === 'modified') && data.offer) {
+                    gerenciarSessao(id, data);
+                }
+                
+                if (change.type === 'removed' || (change.type === 'modified' && !data.offer)) {
+                    fecharConexao(id);
+                    document.getElementById(`monitor-${id}`)?.remove();
+                }
+            });
+        });
+
+        async function gerenciarSessao(id, sessao) {
+            let box = document.getElementById(`monitor-${id}`);
+            if (!box) {
+                box = document.createElement('div');
+                box.id = `monitor-${id}`;
+                box.className = 'monitor-box';
+                box.innerHTML = `
+                    <button class="btn-exit-zoom" onclick="document.exitFullscreen()">SAIR DO ZOOM</button>
+                    <div class="cam-info"><span class="cam-name">${sessao.nome || 'CAMERA'}</span><span id="st-${id}">SYNC...</span></div>
+                    <div class="video-container"><video id="video-${id}" autoplay playsinline muted></video></div>
+                    <div class="controls">
+                        <button id="btn-audio-${id}" onclick="alternarAudio('${id}')">ÁUDIO</button>
+                        <button onclick="alternarTelaCheia('${id}')">ZOOM</button>
+                        <button onclick="inverterCameraRemoto('${id}')">INVERTER</button>
+                        <button onclick="renomearCamera('${id}')">RENOMEAR</button>
+                        <button class="btn-apagar" onclick="apagarSessao('${id}')">DERRUBAR</button>
+                    </div>
+                `;
+                document.getElementById('cctvGrid').appendChild(box);
+            }
+
+            if (conexoesAtivas[id]) {
+                conexoesAtivas[id].close();
+            }
+
+            const pc = new RTCPeerConnection(configuration);
+            conexoesAtivas[id] = pc;
+            const stream = new MediaStream();
+            const videoEl = document.getElementById(`video-${id}`);
+            videoEl.srcObject = stream;
+
+            pc.ontrack = e => e.streams[0].getTracks().forEach(t => stream.addTrack(t));
+            pc.onicecandidate = e => e.candidate && setDoc(doc(collection(db, "sessoes", id, 'calleeCandidates')), e.candidate.toJSON());
+            pc.onconnectionstatechange = () => {
+                const el = document.getElementById(`st-${id}`);
+                if (el) el.innerText = pc.connectionState.toUpperCase();
+            };
+
+            await pc.setRemoteDescription(new RTCSessionDescription(sessao.offer));
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            await updateDoc(doc(db, "sessoes", id), { answer: { type: answer.type, sdp: answer.sdp } });
+
+            onSnapshot(collection(db, "sessoes", id, 'callerCandidates'), snap => {
+                snap.docChanges().forEach(async c => {
+                    if (c.type === 'added' && pc.signalingState !== 'closed') {
+                        await pc.addIceCandidate(new RTCIceCandidate(c.doc.data()));
+                    }
+                });
+            });
+        }
+
+        function fecharConexao(id) {
+            if (conexoesAtivas[id]) {
+                conexoesAtivas[id].close();
+                delete conexoesAtivas[id];
+            }
+        }
+
+        window.alternarTelaCheia = (id) => {
+            const el = document.getElementById(`monitor-${id}`);
+            if (!document.fullscreenElement) el.requestFullscreen();
+            else document.exitFullscreen();
+        };
+
+        window.inverterCameraRemoto = async (id) => {
+            await updateDoc(doc(db, "sessoes", id), { comando: 'flip', offer: deleteField(), answer: deleteField() });
+        };
+
+        window.renomearCamera = async (id) => {
+            const novoNome = prompt("Novo nome:");
+            if (novoNome) await updateDoc(doc(db, "sessoes", id), { nome: novoNome });
+        };
+
+        window.alternarAudio = (id) => {
+            const v = document.getElementById(`video-${id}`);
+            v.muted = !v.muted;
+            document.getElementById(`btn-audio-${id}`).classList.toggle('active');
+        };
+
+        window.apagarSessao = id => deleteDoc(doc(db, "sessoes", id));
+    </script>
+</body>
+</html>
